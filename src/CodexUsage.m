@@ -6,17 +6,35 @@
 @property NSTimeInterval primaryReset;
 @property NSTimeInterval secondaryReset;
 @property NSTimeInterval observedAt;
+@property NSTimeInterval fileModifiedAt;
+@property NSInteger rowIndex;
+@property NSString *limitId;
 @property BOOL hasPrimary;
 @property BOOL hasSecondary;
 @end
 @implementation UsageSnapshot @end
 
 @interface UsageReader : NSObject
+@property UsageSnapshot *cachedServerSnapshot;
+@property NSTimeInterval lastServerAttempt;
 - (UsageSnapshot *)latest;
 @end
 
 @implementation UsageReader
 - (UsageSnapshot *)latest {
+    UsageSnapshot *headerSnapshot = [self latestFromCodexResponseHeaders];
+    if (headerSnapshot) return headerSnapshot;
+
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - self.lastServerAttempt > 30) {
+        self.lastServerAttempt = now;
+        UsageSnapshot *serverSnapshot = [self latestFromCodexAppServer];
+        if (serverSnapshot) self.cachedServerSnapshot = serverSnapshot;
+    }
+    if (self.cachedServerSnapshot && now - self.cachedServerSnapshot.observedAt < 180) {
+        return self.cachedServerSnapshot;
+    }
+
     NSString *home = NSHomeDirectory();
     NSArray<NSString *> *roots = @[
         [home stringByAppendingPathComponent:@".codex/sessions"],
@@ -42,21 +60,219 @@
         return [b[@"date"] compare:a[@"date"]];
     }];
 
-    UsageSnapshot *best = nil;
+    NSMutableArray<UsageSnapshot *> *all = NSMutableArray.array;
     NSUInteger count = MIN((NSUInteger)80, files.count);
     for (NSUInteger i = 0; i < count; i++) {
-        UsageSnapshot *snapshot = [self snapshotFromURL:files[i][@"url"]];
-        if (!snapshot) continue;
-        if (!best || snapshot.observedAt > best.observedAt) {
+        [all addObjectsFromArray:[self snapshotsFromURL:files[i][@"url"]]];
+    }
+
+    NSPredicate *codexPredicate = [NSPredicate predicateWithBlock:^BOOL(UsageSnapshot *snapshot, NSDictionary *bindings) {
+        return [snapshot.limitId isEqualToString:@"codex"];
+    }];
+    NSArray<UsageSnapshot *> *official = [all filteredArrayUsingPredicate:codexPredicate];
+    NSArray<UsageSnapshot *> *pool = official.count ? official : all;
+    if (!pool.count) return nil;
+
+    NSTimeInterval newestFile = [[pool valueForKeyPath:@"@max.fileModifiedAt"] doubleValue];
+    NSPredicate *newestFilePredicate = [NSPredicate predicateWithBlock:^BOOL(UsageSnapshot *snapshot, NSDictionary *bindings) {
+        return fabs(snapshot.fileModifiedAt - newestFile) < 0.001;
+    }];
+    NSArray<UsageSnapshot *> *sameFile = [pool filteredArrayUsingPredicate:newestFilePredicate];
+
+    NSTimeInterval newestEvent = [[sameFile valueForKeyPath:@"@max.observedAt"] doubleValue];
+    NSPredicate *newestEventPredicate = [NSPredicate predicateWithBlock:^BOOL(UsageSnapshot *snapshot, NSDictionary *bindings) {
+        return fabs(snapshot.observedAt - newestEvent) < 0.001;
+    }];
+    NSArray<UsageSnapshot *> *sameEvent = [sameFile filteredArrayUsingPredicate:newestEventPredicate];
+
+    UsageSnapshot *best = nil;
+    for (UsageSnapshot *snapshot in sameEvent) {
+        if (!best || snapshot.rowIndex < best.rowIndex) {
             best = snapshot;
         }
     }
     return best;
 }
 
-- (UsageSnapshot *)snapshotFromURL:(NSURL *)url {
+- (UsageSnapshot *)latestFromCodexResponseHeaders {
+    NSString *home = NSHomeDirectory();
+    NSArray<NSString *> *databases = @[
+        [home stringByAppendingPathComponent:@".codex/logs_2.sqlite"],
+        [home stringByAppendingPathComponent:@".codex/sqlite/logs_2.sqlite"]
+    ];
+
+    for (NSString *database in databases) {
+        if (![NSFileManager.defaultManager fileExistsAtPath:database]) continue;
+        NSString *query = @"select feedback_log_body from logs where feedback_log_body like '%x-codex-primary-used-percent%' order by id desc limit 1;";
+        NSString *body = [self runExecutable:@"/usr/bin/sqlite3" arguments:@[@"-readonly", database, query] timeout:2.0];
+        UsageSnapshot *snapshot = [self snapshotFromResponseHeaderText:body];
+        if (snapshot) return snapshot;
+    }
+    return nil;
+}
+
+- (NSString *)runExecutable:(NSString *)path arguments:(NSArray<NSString *> *)arguments timeout:(NSTimeInterval)timeout {
+    if (![NSFileManager.defaultManager isExecutableFileAtPath:path]) return nil;
+
+    NSPipe *output = NSPipe.pipe;
+    NSPipe *error = NSPipe.pipe;
+    NSTask *task = NSTask.new;
+    task.executableURL = [NSURL fileURLWithPath:path];
+    task.arguments = arguments;
+    task.standardOutput = output;
+    task.standardError = error;
+
+    @try {
+        [task launch];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    while (task.isRunning && deadline.timeIntervalSinceNow > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    }
+    if (task.isRunning) {
+        [task terminate];
+        return nil;
+    }
+    if (task.terminationStatus != 0) return nil;
+
+    NSData *data = [output.fileHandleForReading readDataToEndOfFile];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+- (UsageSnapshot *)snapshotFromResponseHeaderText:(NSString *)text {
+    if (!text.length) return nil;
+
+    NSNumber *primaryUsed = [self numberForHeader:@"x-codex-primary-used-percent" inText:text];
+    NSNumber *secondaryUsed = [self numberForHeader:@"x-codex-secondary-used-percent" inText:text];
+    if (!primaryUsed && !secondaryUsed) return nil;
+
+    UsageSnapshot *snapshot = UsageSnapshot.new;
+    snapshot.observedAt = NSDate.date.timeIntervalSince1970;
+    snapshot.fileModifiedAt = snapshot.observedAt;
+    snapshot.rowIndex = 0;
+    snapshot.limitId = [self stringForHeader:@"x-codex-active-limit" inText:text];
+
+    if (primaryUsed) {
+        snapshot.hasPrimary = YES;
+        snapshot.primaryRemaining = MAX(0, MIN(100, 100 - primaryUsed.doubleValue));
+        snapshot.primaryReset = [self numberForHeader:@"x-codex-primary-reset-at" inText:text].doubleValue;
+    }
+    if (secondaryUsed) {
+        snapshot.hasSecondary = YES;
+        snapshot.secondaryRemaining = MAX(0, MIN(100, 100 - secondaryUsed.doubleValue));
+        snapshot.secondaryReset = [self numberForHeader:@"x-codex-secondary-reset-at" inText:text].doubleValue;
+    }
+    return snapshot;
+}
+
+- (NSNumber *)numberForHeader:(NSString *)header inText:(NSString *)text {
+    NSString *value = [self stringForHeader:header inText:text];
+    return value.length ? @(value.doubleValue) : nil;
+}
+
+- (NSString *)stringForHeader:(NSString *)header inText:(NSString *)text {
+    NSString *pattern = [NSString stringWithFormat:@"\"%@\"[[:space:]]*:[[:space:]]*\"([^\"]+)\"", [NSRegularExpression escapedPatternForString:header]];
+    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern options:0 error:nil];
+    NSTextCheckingResult *match = [regex firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+    if (!match || match.numberOfRanges < 2) return nil;
+    return [text substringWithRange:[match rangeAtIndex:1]];
+}
+
+- (UsageSnapshot *)latestFromCodexAppServer {
+    NSArray<NSString *> *candidates = @[
+        @"/Applications/Codex.app/Contents/Resources/codex",
+        @"/opt/homebrew/bin/codex",
+        @"/usr/local/bin/codex"
+    ];
+
+    NSString *codex = nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *path in candidates) {
+        if ([fm isExecutableFileAtPath:path]) {
+            codex = path;
+            break;
+        }
+    }
+    if (!codex) return nil;
+
+    NSPipe *input = NSPipe.pipe;
+    NSPipe *output = NSPipe.pipe;
+    NSPipe *error = NSPipe.pipe;
+    NSTask *task = NSTask.new;
+    task.executableURL = [NSURL fileURLWithPath:codex];
+    task.arguments = @[@"app-server", @"--stdio"];
+    task.standardInput = input;
+    task.standardOutput = output;
+    task.standardError = error;
+
+    @try {
+        [task launch];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+
+    NSString *request = @"{\"id\":1,\"method\":\"account/rateLimits/read\"}\n";
+    NSData *requestData = [request dataUsingEncoding:NSUTF8StringEncoding];
+    [input.fileHandleForWriting writeData:requestData];
+    [input.fileHandleForWriting closeFile];
+
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:4.0];
+    while (task.isRunning && deadline.timeIntervalSinceNow > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    }
+    if (task.isRunning) {
+        [task terminate];
+        return nil;
+    }
+    if (task.terminationStatus != 0) return nil;
+
+    NSData *data = [output.fileHandleForReading readDataToEndOfFile];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!lineData.length) continue;
+        NSDictionary *root = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+        NSDictionary *result = root[@"result"];
+        if (![result isKindOfClass:NSDictionary.class]) continue;
+
+        NSDictionary *limits = result[@"rateLimits"];
+        if (![limits isKindOfClass:NSDictionary.class]) continue;
+        UsageSnapshot *snapshot = [self snapshotFromAppServerRateLimits:limits];
+        if (snapshot) return snapshot;
+    }
+    return nil;
+}
+
+- (UsageSnapshot *)snapshotFromAppServerRateLimits:(NSDictionary *)limits {
+    NSDictionary *primary = limits[@"primary"];
+    NSDictionary *secondary = limits[@"secondary"];
+    if (![primary isKindOfClass:NSDictionary.class] && ![secondary isKindOfClass:NSDictionary.class]) return nil;
+
+    UsageSnapshot *snapshot = UsageSnapshot.new;
+    snapshot.observedAt = NSDate.date.timeIntervalSince1970;
+    snapshot.fileModifiedAt = snapshot.observedAt;
+    snapshot.rowIndex = 0;
+    snapshot.limitId = limits[@"limitId"];
+
+    if ([primary isKindOfClass:NSDictionary.class]) {
+        snapshot.hasPrimary = YES;
+        snapshot.primaryRemaining = MAX(0, MIN(100, 100 - [primary[@"usedPercent"] doubleValue]));
+        snapshot.primaryReset = [primary[@"resetsAt"] doubleValue];
+    }
+    if ([secondary isKindOfClass:NSDictionary.class]) {
+        snapshot.hasSecondary = YES;
+        snapshot.secondaryRemaining = MAX(0, MIN(100, 100 - [secondary[@"usedPercent"] doubleValue]));
+        snapshot.secondaryReset = [secondary[@"resetsAt"] doubleValue];
+    }
+    return snapshot;
+}
+
+- (NSArray<UsageSnapshot *> *)snapshotsFromURL:(NSURL *)url {
     NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:url error:nil];
-    if (!handle) return nil;
+    if (!handle) return @[];
 
     unsigned long long size = [handle seekToEndOfFile];
     unsigned long long readSize = MIN(size, 512ULL * 1024ULL);
@@ -65,8 +281,13 @@
     [handle closeFile];
 
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSDate *modified = nil;
+    [url getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
+    NSMutableArray<UsageSnapshot *> *snapshots = NSMutableArray.array;
     NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    for (NSString *line in lines.reverseObjectEnumerator) {
+    NSInteger row = 0;
+    for (NSString *line in lines) {
+        row++;
         if ([line rangeOfString:@"\"type\":\"token_count\""].location == NSNotFound) continue;
         NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
         NSDictionary *root = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
@@ -92,9 +313,12 @@
         NSISO8601DateFormatter *formatter = NSISO8601DateFormatter.new;
         formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
         snapshot.observedAt = [[formatter dateFromString:root[@"timestamp"]] timeIntervalSince1970];
-        return snapshot;
+        snapshot.fileModifiedAt = (modified ?: NSDate.distantPast).timeIntervalSince1970;
+        snapshot.rowIndex = row;
+        snapshot.limitId = limits[@"limit_id"];
+        [snapshots addObject:snapshot];
     }
-    return nil;
+    return snapshots;
 }
 @end
 
@@ -102,6 +326,7 @@
 @property UsageReader *reader;
 @property UsageSnapshot *snapshot;
 @property NSTimer *timer;
+@property BOOL refreshInFlight;
 @end
 
 @implementation UsageView
@@ -127,8 +352,16 @@
 }
 
 - (void)refresh {
-    self.snapshot = [self.reader latest];
-    [self setNeedsDisplay:YES];
+    if (self.refreshInFlight) return;
+    self.refreshInFlight = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        UsageSnapshot *snapshot = [self.reader latest];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.snapshot = snapshot;
+            self.refreshInFlight = NO;
+            [self setNeedsDisplay:YES];
+        });
+    });
 }
 
 - (NSColor *)colorForRemaining:(double)value {
