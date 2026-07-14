@@ -5,6 +5,8 @@
 @property double secondaryRemaining;
 @property NSTimeInterval primaryReset;
 @property NSTimeInterval secondaryReset;
+@property double primaryWindowMinutes;
+@property double secondaryWindowMinutes;
 @property NSTimeInterval observedAt;
 @property NSTimeInterval fileModifiedAt;
 @property NSInteger rowIndex;
@@ -159,11 +161,14 @@
         snapshot.hasPrimary = YES;
         snapshot.primaryRemaining = MAX(0, MIN(100, 100 - primaryUsed.doubleValue));
         snapshot.primaryReset = [self numberForHeader:@"x-codex-primary-reset-at" inText:text].doubleValue;
+        snapshot.primaryWindowMinutes = [self numberForHeader:@"x-codex-primary-window-minutes" inText:text].doubleValue;
     }
     if (secondaryUsed) {
         snapshot.hasSecondary = YES;
         snapshot.secondaryRemaining = MAX(0, MIN(100, 100 - secondaryUsed.doubleValue));
         snapshot.secondaryReset = [self numberForHeader:@"x-codex-secondary-reset-at" inText:text].doubleValue;
+        snapshot.secondaryWindowMinutes = [self numberForHeader:@"x-codex-secondary-window-minutes" inText:text].doubleValue;
+        if (snapshot.secondaryWindowMinutes <= 0) snapshot.hasSecondary = NO;
     }
     return snapshot;
 }
@@ -261,11 +266,14 @@
         snapshot.hasPrimary = YES;
         snapshot.primaryRemaining = MAX(0, MIN(100, 100 - [primary[@"usedPercent"] doubleValue]));
         snapshot.primaryReset = [primary[@"resetsAt"] doubleValue];
+        snapshot.primaryWindowMinutes = [primary[@"windowMinutes"] doubleValue];
     }
     if ([secondary isKindOfClass:NSDictionary.class]) {
         snapshot.hasSecondary = YES;
         snapshot.secondaryRemaining = MAX(0, MIN(100, 100 - [secondary[@"usedPercent"] doubleValue]));
         snapshot.secondaryReset = [secondary[@"resetsAt"] doubleValue];
+        snapshot.secondaryWindowMinutes = [secondary[@"windowMinutes"] doubleValue];
+        if (snapshot.secondaryWindowMinutes <= 0) snapshot.hasSecondary = NO;
     }
     return snapshot;
 }
@@ -303,11 +311,14 @@
             snapshot.hasPrimary = YES;
             snapshot.primaryRemaining = MAX(0, MIN(100, 100 - [primary[@"used_percent"] doubleValue]));
             snapshot.primaryReset = [primary[@"resets_at"] doubleValue];
+            snapshot.primaryWindowMinutes = [primary[@"window_minutes"] doubleValue];
         }
         if ([secondary isKindOfClass:NSDictionary.class]) {
             snapshot.hasSecondary = YES;
             snapshot.secondaryRemaining = MAX(0, MIN(100, 100 - [secondary[@"used_percent"] doubleValue]));
             snapshot.secondaryReset = [secondary[@"resets_at"] doubleValue];
+            snapshot.secondaryWindowMinutes = [secondary[@"window_minutes"] doubleValue];
+            if (snapshot.secondaryWindowMinutes <= 0) snapshot.hasSecondary = NO;
         }
 
         NSISO8601DateFormatter *formatter = NSISO8601DateFormatter.new;
@@ -380,11 +391,33 @@
     return [NSString stringWithFormat:@"%ldm until reset", MAX(1, minutes)];
 }
 
+- (NSString *)compactCountdown:(NSTimeInterval)reset {
+    NSInteger seconds = MAX(0, (NSInteger)(reset - NSDate.date.timeIntervalSince1970));
+    NSInteger days = seconds / 86400;
+    NSInteger hours = (seconds % 86400) / 3600;
+    NSInteger minutes = (seconds % 3600) / 60;
+    if (days > 0) return [NSString stringWithFormat:@"%ldd %ldh left", days, hours];
+    if (hours > 0) return [NSString stringWithFormat:@"%ldh %ldm left", hours, minutes];
+    return [NSString stringWithFormat:@"%ldm left", MAX(1, minutes)];
+}
+
+- (double)resetRemainingPercent:(NSTimeInterval)reset window:(NSTimeInterval)window {
+    if (reset <= 0 || window <= 0) return -1;
+    NSTimeInterval remaining = reset - NSDate.date.timeIntervalSince1970;
+    return MAX(0, MIN(100, remaining / window * 100.0));
+}
+
+- (NSString *)titleForWindowMinutes:(double)minutes fallback:(NSString *)fallback {
+    if (minutes == 300) return @"5-hour limit";
+    if (minutes == 10080) return @"Weekly limit";
+    return fallback;
+}
+
 - (void)drawLabel:(NSString *)text at:(NSPoint)point font:(NSFont *)font color:(NSColor *)color {
     [text drawAtPoint:point withAttributes:@{NSFontAttributeName: font, NSForegroundColorAttributeName: color}];
 }
 
-- (void)drawMeterAtY:(CGFloat)y title:(NSString *)title remaining:(double)remaining reset:(NSTimeInterval)reset available:(BOOL)available {
+- (void)drawMeterAtY:(CGFloat)y title:(NSString *)title remaining:(double)remaining reset:(NSTimeInterval)reset available:(BOOL)available windowMinutes:(double)windowMinutes {
     [self drawLabel:title at:NSMakePoint(12, y) font:[NSFont systemFontOfSize:11 weight:NSFontWeightSemibold] color:[NSColor.blackColor colorWithAlphaComponent:.68]];
     NSString *value = available ? [NSString stringWithFormat:@"%.0f%%", remaining] : @"--";
     NSDictionary *attrs = @{
@@ -394,7 +427,7 @@
     NSSize valueSize = [value sizeWithAttributes:attrs];
     [value drawAtPoint:NSMakePoint(self.bounds.size.width - 12 - valueSize.width, y - 4) withAttributes:attrs];
 
-    CGFloat barY = y + 27;
+    CGFloat barY = y + 26;
     CGFloat width = self.bounds.size.width - 24;
     [[NSColor.separatorColor colorWithAlphaComponent:.42] setFill];
     [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(12, barY, width, 5) xRadius:2.5 yRadius:2.5] fill];
@@ -403,8 +436,22 @@
         [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(12, barY, width * remaining / 100.0, 5) xRadius:2.5 yRadius:2.5] fill];
     }
 
-    NSString *resetText = available ? [self countdown:reset] : @"Waiting for Codex data";
-    [self drawLabel:resetText at:NSMakePoint(12, barY + 10) font:[NSFont systemFontOfSize:10 weight:NSFontWeightMedium] color:[NSColor.blackColor colorWithAlphaComponent:.50]];
+    NSFont *resetFont = [NSFont systemFontOfSize:10 weight:NSFontWeightMedium];
+    NSColor *resetColor = [NSColor.blackColor colorWithAlphaComponent:.50];
+    NSTimeInterval resetWindow = windowMinutes * 60;
+    NSString *resetText = available ? (resetWindow > 0 ? [self compactCountdown:reset] : [self countdown:reset]) : @"Waiting for Codex data";
+    [self drawLabel:resetText at:NSMakePoint(12, barY + 10) font:resetFont color:resetColor];
+
+    double resetPercent = available ? [self resetRemainingPercent:reset window:resetWindow] : -1;
+    if (resetPercent >= 0 && windowMinutes == 10080) {
+        NSString *resetPercentText = [NSString stringWithFormat:@"%.0f%%/7d", resetPercent];
+        NSDictionary *resetPercentAttrs = @{
+            NSFontAttributeName: resetFont,
+            NSForegroundColorAttributeName: resetColor
+        };
+        NSSize resetPercentSize = [resetPercentText sizeWithAttributes:resetPercentAttrs];
+        [resetPercentText drawAtPoint:NSMakePoint(self.bounds.size.width - 12 - resetPercentSize.width, barY + 10) withAttributes:resetPercentAttrs];
+    }
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -415,8 +462,14 @@
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12, 11, 6, 6)] fill];
     NSString *status = fresh ? @"CODEX ENERGY · LIVE" : @"CODEX ENERGY · RECENT";
     [self drawLabel:status at:NSMakePoint(25, 8) font:[NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightBold] color:[NSColor.blackColor colorWithAlphaComponent:.62]];
-    [self drawMeterAtY:34 title:@"5-hour limit" remaining:self.snapshot.primaryRemaining reset:self.snapshot.primaryReset available:self.snapshot.hasPrimary];
-    [self drawMeterAtY:94 title:@"Weekly limit" remaining:self.snapshot.secondaryRemaining reset:self.snapshot.secondaryReset available:self.snapshot.hasSecondary];
+    CGFloat y = 33;
+    if (self.snapshot.hasPrimary) {
+        [self drawMeterAtY:y title:[self titleForWindowMinutes:self.snapshot.primaryWindowMinutes fallback:@"Primary limit"] remaining:self.snapshot.primaryRemaining reset:self.snapshot.primaryReset available:YES windowMinutes:self.snapshot.primaryWindowMinutes];
+        y += 60;
+    }
+    if (self.snapshot.hasSecondary) {
+        [self drawMeterAtY:y title:[self titleForWindowMinutes:self.snapshot.secondaryWindowMinutes fallback:@"Secondary limit"] remaining:self.snapshot.secondaryRemaining reset:self.snapshot.secondaryReset available:YES windowMinutes:self.snapshot.secondaryWindowMinutes];
+    }
 }
 @end
 
@@ -429,7 +482,7 @@
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 
-    NSSize size = NSMakeSize(190, 160);
+    NSSize size = NSMakeSize(178, 92);
     self.panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
                                             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                               backing:NSBackingStoreBuffered
